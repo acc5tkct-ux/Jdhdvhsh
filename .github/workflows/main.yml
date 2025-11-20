@@ -1,0 +1,224 @@
+name: 🚀 Windows 11 Pro RDP - PRO (Stable)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  win11-pro-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+
+      - name: '01 - Init encoding'
+        shell: powershell
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $OutputEncoding = [System.Text.Encoding]::UTF8
+          chcp 65001 > $null
+
+      - name: '02 - Banner'
+        shell: powershell
+        run: |
+          Write-Host "==========================================="
+          Write-Host "   WINDOWS 11 PRO RDP — STABLE WORKFLOW"
+          Write-Host "   Author: assistant (auto-generated)"
+          Write-Host "==========================================="
+
+      - name: '03 - Enable RDP & firewall rule'
+        shell: powershell
+        run: |
+          try {
+            Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+            Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+            netsh advfirewall firewall add rule name="Allow-RDP-3389" dir=in action=allow protocol=TCP localport=3389 2>$null | Out-Null
+            Write-Host "RDP enabled and firewall allowed."
+          } catch {
+            Write-Warning "RDP/firewall step issued warning: $($_.Exception.Message)"
+          }
+
+      - name: '04 - Create or ensure local admin user (ngancute)'
+        shell: powershell
+        run: |
+          $usr = "ngancute"
+          $pwd = "ngan@2010"
+          try {
+            if (-not (Get-LocalUser -Name $usr -ErrorAction SilentlyContinue)) {
+              Write-Host "User '$usr' not found — creating..."
+              $secure = ConvertTo-SecureString $pwd -AsPlainText -Force
+              New-LocalUser -Name $usr -Password $secure -FullName $usr -Description "RDP user" -PasswordNeverExpires:$true -AccountNeverExpires:$true
+              Add-LocalGroupMember -Group "Administrators" -Member $usr -ErrorAction SilentlyContinue
+              Add-LocalGroupMember -Group "Remote Desktop Users" -Member $usr -ErrorAction SilentlyContinue
+              Write-Host "User '$usr' created and added to groups."
+            } else {
+              Write-Host "User '$usr' already exists — ensuring group membership..."
+              Add-LocalGroupMember -Group "Administrators" -Member $usr -ErrorAction SilentlyContinue
+              Add-LocalGroupMember -Group "Remote Desktop Users" -Member $usr -ErrorAction SilentlyContinue
+            }
+            echo "RDP_USER=$usr" >> $env:GITHUB_ENV
+            echo "RDP_PASS=$pwd" >> $env:GITHUB_ENV
+            # show user list (brief)
+            Get-LocalUser | Select-Object Name,Enabled | ForEach-Object { Write-Host "$($_.Name) : $($_.Enabled)" }
+          } catch {
+            Write-Error "User creation step failed: $($_.Exception.Message)"
+            exit 1
+          }
+
+      - name: '05 - Helper: download-retry function'
+        shell: powershell
+        run: |
+          function Download-Retry {
+            param(
+              [Parameter(Mandatory=$true)][string]$Url,
+              [Parameter(Mandatory=$true)][string]$OutFile,
+              [int]$Tries = 5,
+              [int]$Delay = 5
+            )
+            for ($i=1; $i -le $Tries; $i++) {
+              try {
+                Write-Host "Attempt $i/$Tries: downloading $Url ..."
+                if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+                  curl.exe -L $Url -o $OutFile
+                } else {
+                  Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 120
+                }
+                if (Test-Path $OutFile) {
+                  Write-Host "Downloaded to $OutFile"
+                  return $true
+                }
+              } catch {
+                Write-Warning "Download attempt $i failed: $($_.Exception.Message)"
+              }
+              Start-Sleep -Seconds $Delay
+            }
+            return $false
+          }
+          # persist function for subsequent steps
+          Set-Content -Path "$env:TEMP\download-retry.ps1" -Value (Get-Command Download-Retry).ScriptBlock.ToString()
+
+      - name: '06 - Install Google Chrome (robust)'
+        shell: powershell
+        run: |
+          . $env:TEMP\download-retry.ps1
+          $out = "$env:TEMP\chrome_installer.exe"
+          $url = "https://dl.google.com/chrome/install/latest/chrome_installer.exe"
+          if (Download-Retry -Url $url -OutFile $out -Tries 6 -Delay 5) {
+            Write-Host "Launching Chrome installer..."
+            try {
+              Start-Process -FilePath $out -ArgumentList "/silent","/install" -Wait -NoNewWindow -ErrorAction Stop
+              Write-Host "Chrome installer finished."
+            } catch {
+              Write-Warning "Chrome installer silent mode failed or timed out: $($_.Exception.Message)"
+            }
+          } else {
+            Write-Warning "Failed to download Chrome after retries — skipping Chrome install."
+          }
+
+      - name: '07 - Install Discord (robust)'
+        shell: powershell
+        run: |
+          . $env:TEMP\download-retry.ps1
+          $out = "$env:TEMP\discord_installer.exe"
+          $url = "https://discord.com/api/download?platform=win"
+          if (Download-Retry -Url $url -OutFile $out -Tries 6 -Delay 5) {
+            Write-Host "Launching Discord installer..."
+            try {
+              # try silent first, fallback to normal run with timeout
+              Start-Process -FilePath $out -ArgumentList "/S" -Wait -NoNewWindow -ErrorAction Stop
+              Write-Host "Discord installed (silent)."
+            } catch {
+              Write-Warning "Silent install failed, running installer (non-silent) for a short timeout..."
+              $p = Start-Process -FilePath $out -PassThru
+              try { $p | Wait-Process -Timeout 120 } catch { Write-Warning "Discord installer timed out or returned non-zero." }
+            }
+          } else {
+            Write-Warning "Failed to download Discord after retries — skipping Discord."
+          }
+
+      - name: '08 - Optional: Tailscale (if TAILSCALE_AUTH secret present)'
+        shell: powershell
+        env:
+          TAILSCALE_AUTH: ${{ secrets.TAILSCALE_AUTH }}
+        run: |
+          if ($env:TAILSCALE_AUTH) {
+            try {
+              . $env:TEMP\download-retry.ps1
+              $msi = "$env:TEMP\tailscale.msi"
+              if (Download-Retry -Url "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi -Tries 5 -Delay 5) {
+                Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/qn", "/norestart" -Wait -NoNewWindow
+                Start-Sleep -Seconds 6
+                & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TAILSCALE_AUTH --hostname="gh-win11-${env:GITHUB_RUN_ID}" --accept-routes --accept-dns --reset
+                Start-Sleep -Seconds 6
+                $tsip = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null
+                if ($tsip -and $tsip -match '\d+\.\d+\.\d+\.\d+') {
+                  echo "TAILSCALE_IP=$tsip" >> $env:GITHUB_ENV
+                  Write-Host "Tailscale IP: $tsip"
+                } else {
+                  Write-Warning "Tailscale started but IP not available."
+                }
+              } else {
+                Write-Warning "Failed to download/install Tailscale."
+              }
+            } catch {
+              Write-Warning "Tailscale step warning: $($_.Exception.Message)"
+            }
+          } else {
+            Write-Host "No TAILSCALE_AUTH secret provided — skipping Tailscale."
+          }
+
+      - name: '09 - Display connection info'
+        shell: powershell
+        run: |
+          $addr = $env:TAILSCALE_IP
+          if (-not $addr) {
+            try {
+              $ips = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "169.*" -and $_.IPAddress -ne "127.0.0.1" }
+              if ($ips -and $ips.Count -gt 0) {
+                $addr = $ips[0].IPAddress
+              } else {
+                $addr = "localhost"
+              }
+            } catch {
+              $addr = "localhost"
+            }
+          }
+          $u = $env:RDP_USER
+          $p = $env:RDP_PASS
+          Write-Host "===================================="
+          Write-Host "RDP ACCESS INFO"
+          Write-Host "User: $u"
+          Write-Host "Pass: $p"
+          Write-Host "Host: $addr"
+          Write-Host "Port: 3389"
+          Write-Host "Note: Runner will stop after 6 hours (GitHub limit)."
+          Write-Host "===================================="
+          echo "RDP_HOST=$addr" >> $env:GITHUB_ENV
+
+      - name: '10 - Keep-alive & basic monitor (6 hours)'
+        shell: powershell
+        run: |
+          Write-Host "Starting keep-alive loop for up to 6 hours..."
+          $end = (Get-Date).AddSeconds(21600)
+          while ((Get-Date) -lt $end) {
+            $now = Get-Date
+            Write-Host ("[{0}] Running... ends at {1}" -f $now.ToString('HH:mm:ss'), $end.ToString('HH:mm:ss'))
+            try {
+              $svc = Get-Service -Name TermService -ErrorAction SilentlyContinue
+              if ($svc) { Write-Host "TermService = $($svc.Status)" }
+            } catch {}
+            Start-Sleep -Seconds 30
+          }
+          Write-Host "Keep-alive finished (6 hours elapsed)."
+
+      - name: '11 - Cleanup (safe, never fail)'
+        if: always()
+        shell: powershell
+        run: |
+          Write-Host "Running cleanup tasks (best-effort)..."
+          try {
+            netsh advfirewall firewall delete rule name="Allow-RDP-3389" 2>$null | Out-Null
+          } catch {
+            Write-Host "Cleanup caught an error (ignored): $($_.Exception.Message)"
+          }
+          Write-Host "Cleanup complete. Exiting with success."
+          exit 0
